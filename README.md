@@ -60,8 +60,9 @@ python rinnegan.py               # send Telegram/Discord alerts
 You can automate Rinnegan to run every hour using cron on Linux:
 crontab -e
 Add the following line:
-
+```
 0 * * * * /usr/bin/python3 /path/to/rinnegan.py >> /path/to/rinnegan.log 2>&1
+```
 This will execute the watcher every hour and log its output to rinnegan.log.
 
 ## 🕶️ Hacker Notes
