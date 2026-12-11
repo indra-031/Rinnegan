@@ -46,8 +46,8 @@ It monitors top bug bounty platforms and alerts you when **new programs** appear
 ## ⚙️ Installation
 
 ```bash
-git clone https://github.com/yourname/rinnegan.git
-cd rinnegan
+git clone https://github.com/indra-031/Rinnegan.git
+cd Rinnegan
 pip install -r requirements.txt
 ```
 
