@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import html
 import json
 import logging
@@ -12,28 +13,40 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Set
 
 import requests
+import yaml   # نیاز به PyYAML: pip install pyyaml
 
 # ---------------- Configuration ----------------
-BASE_RAW = "https://raw.githubusercontent.com/arkadiyt/bounty-targets-data/main/data"
+BASE_RAW = "https://raw.githubusercontent.com/pianomanx/bounty-targets-data/main/data"
+BASE_RAW_LISSY = "https://raw.githubusercontent.com/Lissy93/bug-bounties/main"
+
 PLATFORM_FILES = {
-    "HackerOne": f"{BASE_RAW}/hackerone_data.json",
-    "Bugcrowd": f"{BASE_RAW}/bugcrowd_data.json",
-    "Intigriti": f"{BASE_RAW}/intigriti_data.json",
-    "YesWeHack": f"{BASE_RAW}/yeswehack_data.json",
-    "Federacy": f"{BASE_RAW}/federacy_data.json",
+    # فورک فعال bounty-targets-data
+    "HackerOne":  f"{BASE_RAW}/hackerone_data.json",
+    "Bugcrowd":   f"{BASE_RAW}/bugcrowd_data.json",
+    "Intigriti":  f"{BASE_RAW}/intigriti_data.json",
+    "YesWeHack":  f"{BASE_RAW}/yeswehack_data.json",
+    "Federacy":   f"{BASE_RAW}/federacy_data.json",
     "DomainsTXT": f"{BASE_RAW}/domains.txt",
     "WildcardsTXT": f"{BASE_RAW}/wildcards.txt",
+    # مخزن Lissy93 (YAML)
+    "Lissy93-Platform":    f"{BASE_RAW_LISSY}/platform-programs.yml",
+    "Lissy93-Independent": f"{BASE_RAW_LISSY}/independent-programs.yml",
 }
-DEFAULT_PLATFORMS = ["HackerOne", "Bugcrowd", "Intigriti", "YesWeHack", "Federacy"]
 
-# NOTE: Keeping same tokens/IDs as in your original file (you can override via env vars)
+DEFAULT_PLATFORMS = [
+    "HackerOne", "Bugcrowd", "Intigriti", "YesWeHack", "Federacy",
+    "Lissy93-Platform", "Lissy93-Independent",
+]
+
+# NOTE: Keeping same tokens/IDs as in your original file
 TELEGRAM_TOKEN = "TELEGRAM_TOKEN"
-TELEGRAM_CHAT_ID = "-TELEGRAM_CHAT_ID"
+TELEGRAM_CHAT_ID = "TELEGRAM_CHAT_ID"
 TELEGRAM_THREAD_ID = None
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 PREV_SNAPSHOT = DATA_DIR / "prev.json"
+LOCK_PATH = BASE_DIR / "rinnegan.lock"
 TIMEOUT = 15
 MAX_RETRIES = 3
 RETRY_BACKOFF = 2
@@ -41,8 +54,8 @@ TELEGRAM_MAX_LEN = 4000
 SLEEP_INTERVAL = 3600  # seconds between automatic runs
 
 # Message grouping & send rate
-PROJECTS_PER_MESSAGE = 8  # how many program-blocks per Telegram message
-SEND_PAUSE_SECONDS = 1    # pause between sending messages (helps avoid 429)
+PROJECTS_PER_MESSAGE = 8
+SEND_PAUSE_SECONDS = 1
 
 # ---------------- Logging ----------------
 logging.basicConfig(
@@ -51,6 +64,51 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger("rinnegan")
+
+# ---------------- Lock ----------------
+
+def acquire_lock():
+    """
+    Try to take an exclusive, non-blocking lock on rinnegan.lock.
+
+    Returns an open file handle on success (used by release_lock to unlock),
+    or None if another instance already holds the lock.
+
+    The lock is per-process (fcntl.flock on an fd), so even if the process
+    dies unexpectedly, the kernel releases it automatically — the leftover
+    .lock file is harmless and will be reused on the next run.
+    """
+    f = open(LOCK_PATH, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        f.write(str(os.getpid()))
+        f.flush()
+        return f
+    except (BlockingIOError, OSError):
+        f.close()
+        return None
+
+
+def release_lock(f):
+    """
+    Release the lock and unlink the .lock file.
+
+    Best-effort: any failure inside here must not break the surrounding
+    run/cleanup logic, so every step is wrapped in its own try/except.
+    """
+    try:
+        fcntl.flock(f, fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        f.close()
+    except Exception:
+        pass
+    try:
+        LOCK_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
+
 
 # ---------------- Helpers ----------------
 
@@ -107,6 +165,17 @@ def fetch_json(url: str, session: Optional[requests.Session] = None) -> Optional
         return None
 
 
+def fetch_yaml(url: str, session: Optional[requests.Session] = None) -> Optional[Any]:
+    text = fetch_text(url, session=session)
+    if text is None:
+        return None
+    try:
+        return yaml.safe_load(text)
+    except Exception:
+        logger.warning("Content at %s was not YAML", url)
+        return None
+
+
 def program_unique_key(p: Dict[str, Any]) -> str:
     url = p.get("url") or p.get("program_url") or p.get("link")
     if url:
@@ -122,7 +191,7 @@ def normalize_platform(p: Optional[str]) -> str:
     return p.strip()
 
 
-# ---------- number / numeric helpers (used by HackerOne logic) ----------
+# ---------- number / numeric helpers ----------
 def _parse_number_like(v: Any) -> Optional[int]:
     if v is None:
         return None
@@ -544,29 +613,23 @@ def build_project_block(p: Dict[str, Any]) -> str:
     url = p.get("url") or ""
     platform = escape_html(p.get("platform") or "unknown")
 
-    # prefer precomputed flags from summary if available
-    # raw_data used as fallback for heuristic functions
     raw_data = p.get("_raw") or p
 
-    # VDP: prefer summary value (bool) if present
     if "vdp" in p:
         vdp_bool = bool(p.get("vdp"))
     else:
         vdp_bool = is_vdp(raw_data)
 
-    # RDP: prefer summary value if present, else heuristic; note: caller may have enforced "if not vdp => rdp"
     if "rdp" in p:
         rdp_bool = bool(p.get("rdp"))
     else:
         rdp_bool = is_rdp(raw_data)
 
-    # Bounty: prefer summary "bounty" if present (already formatted), else compute from raw
     if "bounty" in p and p.get("bounty") is not None:
         bounty = p.get("bounty")
     else:
         bounty = get_bounty(raw_data) or "—"
 
-    # special header handling for scope-added change_type
     change_type = p.get("change_type")
     if change_type == "scope_added":
         added_n = p.get("scope_added_count", 0)
@@ -582,18 +645,15 @@ def build_project_block(p: Dict[str, Any]) -> str:
     lines.append(f"🛡️ <b>VDP:</b> {pretty_bool_str(vdp_bool)}")
     lines.append(f"🔐 <b>RDP:</b> {pretty_bool_str(rdp_bool)}")
 
-    # if scope_added, show a line summarizing how many items were added
     if change_type == "scope_added":
         added_n = p.get("scope_added_count", 0)
         added_preview = ""
         items = p.get("scope_added_items") or []
         if items:
-            # show up to 3 items as preview
             preview_items = items[:3]
             added_preview = " — " + ", ".join(escape_html(x) for x in preview_items) + (", …" if len(items) > 3 else "")
         lines.append(f"🔁 <b>Change:</b> New scope items: {added_n}{added_preview}")
 
-    # Scope summarization (same as before)
     scope_candidate = None
     for key in ("scope", "targets", "in_scope", "inScope", "targets"):
         if p.get(key) is not None:
@@ -627,7 +687,6 @@ def build_platform_count_message(new_programs: List[Dict[str, Any]]) -> str:
     if not new_programs:
         return "No new programs detected."
 
-    # Count separately new programs vs scope additions
     plat_new_counts: Dict[str, int] = {}
     plat_scope_counts: Dict[str, int] = {}
     for p in new_programs:
@@ -643,18 +702,18 @@ def build_platform_count_message(new_programs: List[Dict[str, Any]]) -> str:
         "Intigriti": "🪲",
         "YesWeHack": "🪳",
         "Federacy": "🐝",
+        "Lissy93-Platform": "🧭",
+        "Lissy93-Independent": "🧭",
     }
 
     lines: List[str] = []
-    # If there are new programs, show that header
     if any(plat_new_counts.values()):
         lines.append(f"⚡ <b>New Program Detected</b> ⚡\n")
         for plat, cnt in sorted(plat_new_counts.items(), key=lambda x: (-x[1], x[0])):
             em = emoji_map.get(plat, "▫️")
             lines.append(f"{em} <b>{escape_html(plat)}:</b> {cnt}")
-        lines.append("")  # separation
+        lines.append("")
 
-    # If there are scope additions, show separate header
     if any(plat_scope_counts.values()):
         lines.append(f"🔁 <b>New Scope Added</b> (existing programs updated)\n")
         for plat, cnt in sorted(plat_scope_counts.items(), key=lambda x: (-x[1], x[0])):
@@ -668,20 +727,16 @@ def build_telegram_messages(new_programs: List[Dict[str, Any]], per_message: int
     if not new_programs:
         return ["No new programs detected."]
 
-    header = f""
-    continuation_header = f""
-
     blocks = [build_project_block(p) for p in new_programs]
 
     messages: List[str] = []
     for i in range(0, len(blocks), per_message):
         chunk_blocks = blocks[i:i+per_message]
-        prefix = header if i == 0 else continuation_header
-        msg = prefix + "\n\n".join(chunk_blocks)
+        msg = "\n\n".join(chunk_blocks)
         if len(msg) > TELEGRAM_MAX_LEN:
-            while chunk_blocks and len(prefix + "\n\n".join(chunk_blocks)) > TELEGRAM_MAX_LEN:
+            while chunk_blocks and len("\n\n".join(chunk_blocks)) > TELEGRAM_MAX_LEN:
                 chunk_blocks.pop()
-            msg = prefix + "\n\n".join(chunk_blocks) if chunk_blocks else (prefix + "<em>content truncated</em>")
+            msg = "\n\n".join(chunk_blocks) if chunk_blocks else "<em>content truncated</em>"
         messages.append(msg)
     return messages
 
@@ -774,12 +829,55 @@ def send_discord_message(webhook: str, content: str) -> bool:
 
 # ---------------- Core fetch/merge logic ----------------
 
+def normalize_lissy_program(raw: Dict[str, Any], source_name: str) -> Dict[str, Any]:
+    """
+    تبدیل یک آیتم از فایل‌های YAML مخزن Lissy93 به دیکشنری سازگار با بقیه اسکریپت.
+    فیلدهای name، url، bounty، vdp، rdp و scope استخراج می‌شوند.
+    """
+    company = raw.get("company") or raw.get("name") or "<unknown>"
+    url = raw.get("url") or ""
+    rewards = raw.get("rewards") or []
+    program_type = str(raw.get("program_type") or "").lower()
+
+    # تعیین وجود bounty از روی rewards یا program_type
+    offers_bounty = False
+    if isinstance(rewards, list):
+        offers_bounty = any("*bounty" in str(r).lower() or "bounty" in str(r).lower() for r in rewards)
+    if not offers_bounty and program_type == "bounty":
+        offers_bounty = True
+
+    # ساخت دیکشنری نرمال‌شده
+    normalized = {
+        "name": company,
+        "url": url,
+        "platform": source_name,
+        # فیلدهای bounty
+        "offers_bounties": offers_bounty,
+        "max_payout": raw.get("max_payout"),
+        "min_payout": raw.get("min_payout"),
+        # فیلدهای scope
+        "domains": raw.get("domains"),
+        "scope": raw.get("scope"),
+        # فیلدهای تشخیص VDP
+        "program_type": raw.get("program_type"),
+        "tags": rewards,
+        # ذخیره داده خام برای fallback
+        "_raw": raw,
+    }
+
+    # پاکسازی کلیدهای None
+    normalized = {k: v for k, v in normalized.items() if v is not None}
+    return normalized
+
+
 def fetch_all_programs() -> List[Dict[str, Any]]:
     session = requests.Session()
     all_programs: List[Dict[str, Any]] = []
 
     for plat, url in PLATFORM_FILES.items():
         logger.debug("Fetching source for %s: %s", plat, url)
+
+        # ---- منابع TXT ----
         if url.endswith('.txt'):
             text = fetch_text(url, session=session)
             if not text:
@@ -798,6 +896,29 @@ def fetch_all_programs() -> List[Dict[str, Any]]:
             logger.info("Parsed %d entries from %s", len(lines), plat)
             continue
 
+        # ---- منابع YAML (Lissy93) ----
+        if url.endswith(('.yml', '.yaml')):
+            data = fetch_yaml(url, session=session)
+            if not data:
+                logger.info("Source %s not available or empty, skipping", url)
+                continue
+
+            companies = data.get("companies") if isinstance(data, dict) else data
+            if not isinstance(companies, list):
+                logger.warning("Unexpected YAML structure for %s (no 'companies' list)", url)
+                continue
+
+            count = 0
+            for raw in companies:
+                if not isinstance(raw, dict):
+                    continue
+                normalized = normalize_lissy_program(raw, plat)
+                all_programs.append(normalized)
+                count += 1
+            logger.info("Fetched %d entries from %s (YAML)", count, plat)
+            continue
+
+        # ---- منابع JSON ----
         data = fetch_json(url, session=session)
         if data is None:
             logger.info("Source %s not available or non-JSON, skipping: %s", plat, url)
@@ -921,14 +1042,9 @@ def extract_program_summary(prog: Dict[str, Any]) -> Dict[str, Any]:
         "bounty": get_bounty(prog),
     }
 
-    # determine vdp/rdp (prefer heuristics against raw prog)
     summary["vdp"] = get_vdp(prog)
     summary["rdp"] = get_rdp(prog)
-
-    # enforce user's requested rule: if NOT VDP then RDP True
     summary["rdp"] = bool(summary["rdp"]) or (not bool(summary["vdp"]))
-
-    # keep raw program for build_project_block fallback
     summary["_raw"] = prog
     return summary
 
@@ -936,7 +1052,6 @@ def extract_program_summary(prog: Dict[str, Any]) -> Dict[str, Any]:
 # -------------- New helpers to detect scope diffs ----------------
 
 def _get_scope_candidate_from_prog(prog: Dict[str, Any]) -> Any:
-    # same logic as used elsewhere to pick scope candidate
     for key in ("scope", "targets", "in_scope", "inScope", "targets"):
         if prog.get(key) is not None:
             return prog.get(key)
@@ -961,7 +1076,6 @@ def _scope_items_set_from_candidate(scope_candidate: Any) -> Set[str]:
     if scope_candidate is None:
         return items
     if isinstance(scope_candidate, dict):
-        # try common keys
         if "in_scope" in scope_candidate and isinstance(scope_candidate["in_scope"], (list, tuple)):
             for it in scope_candidate["in_scope"]:
                 s = _extract_text_from_item(it)
@@ -985,7 +1099,6 @@ def _scope_items_set_from_candidate(scope_candidate: Any) -> Set[str]:
             if s:
                 items.add(s.strip().lower())
         return items
-    # fallback: single item
     s = _extract_text_from_item(scope_candidate)
     if s:
         items.add(s.strip().lower())
@@ -1006,11 +1119,9 @@ def detect_new_programs(latest: List[Dict[str, Any]], prev_snapshot: Dict[str, A
     common_keys = set(latest_map.keys()) & set(prev_map.keys())
 
     new_programs: List[Dict[str, Any]] = []
-    # first, add truly new programs (keys not previously present)
     for k in sorted(new_keys):
         new_programs.append(extract_program_summary(latest_map[k]))
 
-    # next, detect scope additions for programs that existed before but gained new scope items
     for k in sorted(common_keys):
         prev_prog = prev_map.get(k) or {}
         latest_prog = latest_map.get(k) or {}
@@ -1018,7 +1129,6 @@ def detect_new_programs(latest: List[Dict[str, Any]], prev_snapshot: Dict[str, A
         latest_scope_candidate = _get_scope_candidate_from_prog(latest_prog)
         prev_set = _scope_items_set_from_candidate(prev_scope_candidate)
         latest_set = _scope_items_set_from_candidate(latest_scope_candidate)
-        # if latest has at least one item that prev didn't -> consider scope_added
         added_items = sorted(list(latest_set - prev_set))
         if added_items:
             summary = extract_program_summary(latest_prog)
@@ -1034,6 +1144,17 @@ def detect_new_programs(latest: List[Dict[str, Any]], prev_snapshot: Dict[str, A
 # ---------------- Single run + loop ----------------
 
 def run_once(dry_run: bool = False, just_hackerone: bool = False) -> Tuple[bool, bool]:
+    # ── single-instance guard ──────────────────────────────
+    # If another rinnegan.py process holds rinnegan.lock, exit cleanly.
+    # The kernel auto-releases the flock if we die, so no stale-lock issues.
+    lock = acquire_lock()
+    if not lock:
+        logger.info(
+            "Another instance is running (lock held on %s), exiting.",
+            LOCK_PATH,
+        )
+        return True, True
+
     try:
         ensure_data_dir()
         prev = load_prev()
@@ -1092,6 +1213,10 @@ def run_once(dry_run: bool = False, just_hackerone: bool = False) -> Tuple[bool,
     except Exception:
         logger.exception("run_once failed")
         return False, False
+    finally:
+        # Always release the lock and remove rinnegan.lock, whether we
+        # succeeded, failed, or were interrupted (Ctrl+C / SIGTERM).
+        release_lock(lock)
 
 
 def main() -> int:
@@ -1106,7 +1231,6 @@ def main() -> int:
     if args.verbose:
         logger.setLevel(logging.DEBUG)
 
-    # ---- RUN ONCE AND EXIT ----
     ok, discord_ok = run_once(dry_run=args.dry_run, just_hackerone=args.just_hackerone)
     return 0 if ok else 1
 
